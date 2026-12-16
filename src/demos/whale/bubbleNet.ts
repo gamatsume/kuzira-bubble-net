@@ -14,7 +14,8 @@ import type { V3 } from "./whaleModel";
 const MAX = 1600;
 const STRIDE = 7; // x, y, z, 半径, 乱数, 濃さ(生き死に), 大粒か
 
-type Bubble = { p: V3; vel: V3; r0: number; seed: number; hero: number; age: number; vz: number; s: number };
+// gain: 明るさの倍率（ふつうは 1。prime で置く泡だけ変えられる）
+type Bubble = { p: V3; vel: V3; r0: number; seed: number; hero: number; age: number; vz: number; s: number; gain: number };
 
 const smooth01 = (x: number) => { const t = Math.min(Math.max(x, 0), 1); return t * t * (3 - 2 * t); };
 
@@ -24,6 +25,11 @@ export type BubbleParams = {
   contrast: number;  // 大小の強弱
   rise: number;      // 浮かぶ速さ（倍率）
   rhythm: number;    // 吐き出しの間隔（秒）
+  /**
+   * 澄んだ海（0〜1。省略で 0 = これまでどおり）。1 に近いほど、
+   * いちばん小さな泡（写真の粒と同じ大きさの点）を作らず、点の速い瞬きと、ほどける穴のちらつきを抑える
+   */
+  clear?: number;
 };
 
 const VS = `#version 300 es
@@ -67,6 +73,7 @@ in float vPad;
 in float vNear;
 out vec4 o;
 uniform float uTime;
+uniform float uClear;      // 澄んだ海（0〜1）
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise(vec2 p){
   vec2 i = floor(p), f = fract(p);
@@ -99,18 +106,19 @@ void main(){
   float spot = exp(-length(q - vDir * 0.5) / (0.12 + blur * 0.4)) * energy;
   // 小さな泡は輪郭より「光の点」として瞬く
   float tiny = 1.0 - smoothstep(2.0, 5.0, vRadPx);
-  spot *= 1.0 + tiny * (0.8 + 0.6 * sin(uTime * 6.0 + seed * 40.0));
+  // 澄んだ海では瞬かせない（速い明滅は、水の中の泡より画面のちらつきに見える）
+  spot *= 1.0 + tiny * mix(0.8 + 0.6 * sin(uTime * 6.0 + seed * 40.0), 0.3, uClear);
   // 大きな泡は、反対側の内縁にもう一つ淡い反射
   float ring2 = exp(-pow((d - 0.8) / (w * 1.4), 2.0)) * smoothstep(0.2, 1.0, dot(nq, -vDir)) * energy * hero;
   // ほどけるほど、粒の穴があいていく
-  float holes = smoothstep(0.35, 0.65, noise(gl_FragCoord.xy * 0.35 + seed * 91.0 + uTime * 0.6) + env * 0.55);
+  float holes = smoothstep(0.35, 0.65, noise(gl_FragCoord.xy * 0.35 + seed * 91.0 + uTime * 0.6 * (1.0 - 0.85 * uClear)) + env * 0.55);
   env *= 1.0 - vNear * 0.55;   // 手前の大きくボケた泡は淡い
   float glow = (ring * 0.95 + ring2 * 0.35 + fill * (0.08 + hero * 0.1) + spot * 0.8) * env * holes;
   // ごく小さな泡は輪郭を描かず、光の点にする
   float dotMode = 1.0 - smoothstep(1.4, 2.6, vRadPx);
   // 点は最低でも 1.5px ほどの光の粒として見えるように（粒子に埋もれない明るさ）
   vec2 qp = (gl_PointCoord * 2.0 - 1.0) * (vRadPx * vPad + 1.0);
-  float dotGlow = exp(-dot(qp, qp) / 1.6) * (2.4 + 0.9 * sin(uTime * 5.0 + seed * 40.0)) * env;
+  float dotGlow = exp(-dot(qp, qp) / 1.6) * mix(2.4 + 0.9 * sin(uTime * 5.0 + seed * 40.0), 1.1, uClear) * env;
   glow = mix(glow, dotGlow, dotMode);
   glow *= edgeFade;
   fill *= edgeFade;
@@ -134,7 +142,7 @@ export function createBubbleNet(gl: WebGL2RenderingContext) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? "link");
   const u: Record<string, WebGLUniformLocation | null> = {};
-  for (const n of ["uAspect", "uPersp", "uOffset", "uH", "uMaxPt", "uTime"]) u[n] = gl.getUniformLocation(prog, n);
+  for (const n of ["uAspect", "uPersp", "uOffset", "uH", "uMaxPt", "uTime", "uClear"]) u[n] = gl.getUniformLocation(prog, n);
   const maxPt = (gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) as Float32Array)[1] || 64;
 
   const data = new Float32Array(MAX * STRIDE);
@@ -156,37 +164,40 @@ export function createBubbleNet(gl: WebGL2RenderingContext) {
   let carry = 0;
   let surface = -1.5;
 
-  const spawn = (at: V3, P: BubbleParams, spread: number, sizeMul = 1) => {
+  const spawn = (at: V3, P: BubbleParams, spread: number, sizeMul = 1, random = Math.random) => {
     if (bubbles.length >= MAX) bubbles.shift();
     // 大きさは 3 段階から選ぶ（大 1 : 中 3 : 小 8）。
     // 小はさらに 3 つに分ける（小の中で 大きめ 2 : 中くらい 4 : 小さめ 10）。段階の中でもばらつかせる。
     // 大小の強弱（contrast）を下げるほど段階どうしが近づき、上げるほど差が開く
-    const roll = Math.random() * 12;
+    const roll = random() * 12;
     const tier = roll < 1 ? 2 : roll < 4 ? 1 : 0;
     let c0: number;
-    if (tier === 2) c0 = 0.95 + (Math.random() - 0.5) * 0.5;
-    else if (tier === 1) c0 = 0.32 + (Math.random() - 0.5) * 0.24;
+    if (tier === 2) c0 = 0.95 + (random() - 0.5) * 0.5;
+    else if (tier === 1) c0 = 0.32 + (random() - 0.5) * 0.24;
     else {
-      const sub = Math.random() * 16;
-      c0 = sub < 2 ? 0.13 + (Math.random() - 0.5) * 0.04      // 小の大きめ
-         : sub < 6 ? 0.065 + (Math.random() - 0.5) * 0.03    // 小の中くらい
-         : 0.022 + (Math.random() - 0.5) * 0.02;             // 小の小さめ
+      const sub = random() * 16;
+      c0 = sub < 2 ? 0.13 + (random() - 0.5) * 0.04      // 小の大きめ
+         : sub < 6 ? 0.065 + (random() - 0.5) * 0.03    // 小の中くらい
+         : (P.clear ?? 0) > 0.5
+           ? 0.05 + (random() - 0.5) * 0.02             // 澄んだ海：小さめも、輪郭のある泡として読める大きさにする
+           : 0.022 + (random() - 0.5) * 0.02;           // 小の小さめ
     }
     const big = Math.max(0, 0.32 + (c0 - 0.32) * P.contrast) * sizeMul;
-    const hero = tier === 2 && Math.random() < 0.35 * Math.min(P.contrast, 1.5) ? 1 : 0;
-    const r = (Math.random() - 0.5) * 2;
-    const a = Math.random() * Math.PI * 2;
+    const hero = tier === 2 && random() < 0.35 * Math.min(P.contrast, 1.5) ? 1 : 0;
+    const r = (random() - 0.5) * 2;
+    const a = random() * Math.PI * 2;
     bubbles.push({
       p: [at[0] + Math.cos(a) * spread * r, at[1] + Math.sin(a) * spread * r, at[2]],
       // 吐き出された勢いで横へ広がり、泡のカーテンになる
-      vel: [Math.cos(a) * 0.03 * Math.random(), Math.sin(a) * 0.03 * Math.random(), 0],
+      vel: [Math.cos(a) * 0.03 * random(), Math.sin(a) * 0.03 * random(), 0],
       // 一番小さな泡はほぼ点（半径の下限を小さく）
       r0: (0.0012 + 0.039 * big) * P.size * (1 + hero * 0.4),
       vz: 0,
       s: big,
-      seed: Math.random(),
+      seed: random(),
       hero,
       age: 0,
+      gain: 1,
     });
   };
 
@@ -240,14 +251,14 @@ export function createBubbleNet(gl: WebGL2RenderingContext) {
       }
       surface = surfaceZ;
     },
-    draw(style: { aspect: number; persp: number; offset: [number, number]; height: number; time: number }) {
+    draw(style: { aspect: number; persp: number; offset: [number, number]; height: number; time: number; clear?: number }) {
       const n = bubbles.length;
       for (let i = 0; i < n; i++) {
         const b = bubbles[i], o = i * STRIDE;
         // 水面の手前で、粒の穴があいて溶けていく
         const toSurface = Math.min(Math.max((b.p[2] - surface) / 1.2, 0), 1);
         const t = Math.min(b.age / 14, 1);
-        const env = Math.min(b.age / 0.35, 1) * toSurface * (1 - smooth01((b.age - 32) / 6));
+        const env = Math.min(b.age / 0.35, 1) * toSurface * (1 - smooth01((b.age - 32) / 6)) * b.gain;
         data[o] = b.p[0]; data[o + 1] = b.p[1]; data[o + 2] = b.p[2];
         data[o + 3] = b.r0 * (1 + 0.4 * t);           // 浮かぶにつれて少し膨らむ
         data[o + 4] = b.seed; data[o + 5] = env; data[o + 6] = b.hero;
@@ -263,6 +274,7 @@ export function createBubbleNet(gl: WebGL2RenderingContext) {
       gl.uniform1f(u.uH, style.height);
       gl.uniform1f(u.uMaxPt, maxPt);
       gl.uniform1f(u.uTime, style.time);
+      gl.uniform1f(u.uClear, style.clear ?? 0);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
       gl.drawArrays(gl.POINTS, 0, n);
@@ -283,6 +295,28 @@ export function createBubbleNet(gl: WebGL2RenderingContext) {
         const b = bubbles[bubbles.length - 1];
         b.vel = [(Math.random() - 0.5) * 0.02, (Math.random() - 0.5) * 0.02, 0];
       }
+    },
+    /**
+     * 泡を、年齢・位置・速さごと直接置く。最初の描画から泡を見せたいとき用（空回しをしない）。
+     * 大きさの段階は spawn と同じ割合で選ぶ。rnd を渡すと、置き方を毎回同じにできる
+     */
+    prime(
+      list: { p: V3; vel: V3; age: number; vz: number; sizeMul: number; gain?: number }[],
+      P: BubbleParams,
+      rnd: () => number = Math.random,
+    ) {
+      for (const q of list) {
+        spawn(q.p, P, 0, q.sizeMul, rnd);
+        const b = bubbles[bubbles.length - 1];
+        b.vel = [q.vel[0], q.vel[1], q.vel[2]];
+        b.age = q.age;
+        b.vz = q.vz;
+        b.gain = q.gain ?? 1;
+      }
+    },
+    /** 次の吐き出しを delay 秒後にする（最初の吐き出しを早めたいとき用） */
+    kick(delay: number) {
+      nextBurst = clock + delay;
     },
     count: () => bubbles.length,
     dispose() {

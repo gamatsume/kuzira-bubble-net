@@ -100,6 +100,9 @@ uniform float uRayGain;      // 光の筋の強さ
 uniform float uHaze;         // 水の霞
 uniform float uSunSpread;    // 太陽のにじみの広がり（前方散乱）
 uniform vec2 uSunOff;        // 光の円の中での太陽の位置（太陽の高さと方角から）
+// 澄んだ海（0〜1。渡さなければ 0 で、これまでどおり）。Portfolio の KV は 1（Codex K-004）
+uniform float uClear;
+uniform vec3 uAbyss;         // 深い水の色（光から遠い暗がりに差す、紺に近い青）
 
 float H(vec2 uv){ return texture(uState, uv).r; }
 
@@ -225,7 +228,8 @@ vec2 bubbleLayer(vec2 p, float K, float R0, float speed, float seed, float t, fl
     float spot = exp(-length(pr - hp) / (size * 0.12 + blur * 0.004)) * energy;
     // 小さな泡は輪郭より「光の点」として瞬く
     float tiny = 1.0 - smoothstep(0.006, 0.014, size);
-    spot *= 1.0 + tiny * (0.8 + 0.6 * sin(t * 6.0 + h3 * 40.0)) * uBubbleContrast;
+    // 澄んだ海では瞬かせない（速い明滅は、水の中の泡より画面のちらつきに見える）
+    spot *= 1.0 + tiny * mix(0.8 + 0.6 * sin(t * 6.0 + h3 * 40.0), 0.3, uClear) * uBubbleContrast;
     // 大きな泡は、反対側の内縁にもう一つ淡い反射が入り、身体がうっすら透ける
     float facing2 = smoothstep(0.2, 1.0, dot(q / max(d, 1e-4), normalize(c)));
     float ring2 = exp(-pow((d - size * 0.8) / (w * 1.4), 2.0)) * facing2 * energy * hero;
@@ -386,8 +390,10 @@ void main(){
   // 泡は光の窓に近いほど光を受ける。窓の中では空を背にして翳る
   float light = 0.2 + (glow * 1.1 * uDepthLight + c * 1.2 + sun) * uLight;
   col *= 1.0 - window * bBody * 0.45;
-  col += bGlow * light * 1.05;
-  col += bHalo.r * light * 0.35 * uHalation;   // 泡のまわりの光のにじみ
+  // 澄んだ海: 見上げた空（光の円）の中は泡で曇らせない
+  float clearSky = 1.0 - window * 0.4 * uClear;
+  col += bGlow * light * 1.05 * clearSky;
+  col += bHalo.r * light * 0.35 * uHalation * clearSky;   // 泡のまわりの光のにじみ
 
   // 水面の揺れのきらめき（窓の中だけ）
   float spec = pow(clamp(length(vec2(hx, hy)) * 3.5, 0.0, 1.0), 2.0);
@@ -419,10 +425,14 @@ void main(){
   float coarse2 = noise2(fc / (uGrainSize * 0.6) + vec2(t8 * 5.17 + 40.0, -t8 * 13.9));
   float fine = hash21(floor(fc) + t8 * 13.7);
   float grain = (coarse - 0.5) * 1.1 + (coarse2 - 0.5) * 0.6 + (fine - 0.5) * 0.55;
-  lum += grain * 0.27 * uGrain * (0.5 + 1.3 * lum * (1.0 - lum)) * (0.55 + 0.45 * smoothstep(0.0, 0.25, lum));
+  // 澄んだ海: 暗い水には粒を乗せない（動く粒は、水の濁りや浮遊物に見える）
+  float grainDark = mix(0.55 + 0.45 * smoothstep(0.0, 0.25, lum), smoothstep(0.05, 0.4, lum), uClear);
+  lum += grain * 0.27 * uGrain * (0.5 + 1.3 * lum * (1.0 - lum)) * grainDark;
   lum = clamp(lum, 0.0, 1.0);
   // 色: 暗部から中間調に色を差し、ハイライトは白に抜く
-  vec3 tinted = mix(uTint * lum * 1.6, vec3(1.0), smoothstep(0.55, 1.0, lum));
+  // 澄んだ海: 光から遠い暗がりほど深い紺へ、光に近いほど水色へ（奥行きを色で見せる）
+  vec3 ink = mix(uTint, uAbyss, uClear * (1.0 - smoothstep(0.04, 0.42, lum)));
+  vec3 tinted = mix(ink * lum * 1.6, vec3(1.0), smoothstep(0.55, 1.0, lum));
   col = mix(vec3(lum), clamp(tinted, 0.0, 1.0), uSaturation);
   o = vec4(col, 1.0);
 }`;
