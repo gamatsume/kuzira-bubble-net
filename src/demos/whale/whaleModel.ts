@@ -33,6 +33,7 @@ export type WhaleParams = {
   f8z?: number;       // 八の字全体の深さのずれ（- で水面寄り）
   f8mirror?: number;  // -1 で左右反転した八の字
   pathKind?: number;  // 0: 八の字 / 1: 八の字の外側を回る楕円（浮き沈みしながら）
+  f8upright?: number;  // 1: 八の字を縦に置く（輪を上下に並べる。縦長の画面用）
 };
 
 export type Vec2 = { x: number; y: number };
@@ -49,8 +50,19 @@ export type WhalePose = {
 
 // 腹側から見た半幅（体長比）。s = 0 吻端 → 1 尾ビレの付け根
 const PROFILE: [number, number][] = [
-  [0.0, 0.026], [0.04, 0.042], [0.1, 0.062], [0.2, 0.086], [0.3, 0.106], [0.4, 0.114],
-  [0.5, 0.1], [0.6, 0.082], [0.7, 0.058], [0.8, 0.036], [0.88, 0.022], [0.94, 0.016], [1.0, 0.018],
+  [0.0, 0.043],
+  [0.04, 0.063],
+  [0.1, 0.079],
+  [0.2, 0.096],
+  [0.3, 0.103],
+  [0.4, 0.099],
+  [0.5, 0.092],
+  [0.6, 0.082],
+  [0.7, 0.058],
+  [0.8, 0.031],
+  [0.88, 0.022],
+  [0.94, 0.016],
+  [1.0, 0.018],
 ];
 const BODY = 0.9;        // 吻端〜尾ビレの付け根（体長比）
 const FIN_AT = 0.29;     // 胸ビレの付け根の位置
@@ -79,7 +91,7 @@ const profile = (s: number) => {
 };
 
 // 振幅の分布: 頭はわずか、胸ビレのあたりが最小、尾に向かって急に増える
-const envelope = (s: number) => 0.12 - 0.35 * s + 1.25 * s * s;
+const envelope = (s: number) => 0.018 + 0.982 * s * s * s;
 
 export type WhaleState = {
   x: number; y: number; heading: number;
@@ -91,6 +103,12 @@ export type WhaleState = {
   tau: number;     // 八の字の上の位置
   trail: { x: number; y: number; z: number; arc: number }[];
   wander: number;
+  // 道筋の形が変わったとき（画面の横縦比の変化・端末の回転）の乗り換え
+  path?: PathShape; // 前のフレームで使った道筋の形
+  ofs?: [number, number, number]; // 新しい道筋からのずれ（ばねで 0 へ戻す）
+  ofsV?: [number, number, number]; // ずれの速さ
+  join?: [number, number, number]; // 別の形の道筋へ泳いで合流する間の、頭の進む向き（単位ベクトル）
+  joinSp?: number; // 合流の間の泳ぐ速さ（ふだんの速さの倍率）
 };
 
 export function createWhale(x: number, y: number, heading: number, length: number): WhaleState {
@@ -128,11 +146,34 @@ export function stepWhale(w: WhaleState, dt: number, P: WhaleParams, aspect: num
 function stepFigure8(w: WhaleState, dt: number, P: WhaleParams) {
   const L = P.length;
   const v = P.speed * L;
-  const at = (t: number) => pathPos(P, t);
+  const shape = pathShape(P);
+  if (w.path && !sameShape(w.path, shape)) switchPath(w, w.path, shape, v);
+  w.path = shape;
+  const at = (t: number) => pathPos(shape, t);
   const p0 = at(w.tau), p1 = at(w.tau + 1e-3);
   const speed = Math.hypot(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z) / 1e-3 || 1;
   w.tau += (v * dt) / speed;
   const p = at(w.tau);
+  // 乗り換えのずれ: 臨界減衰のばねで新しい道筋へ寄せる（位置も速さも途切れない）
+  const o = w.ofs, ov = w.ofsV;
+  if (w.join) {
+    rejoin(w, p, shape, v, L, speed, dt);
+  } else if (o && ov) {
+    // ずれが大きいほど柔らかく引く。引く力（加速度）を、泳ぐ速さで曲がれる程度に抑える。
+    // 固いばねだと 0.3 秒ほどで向きが 2 rad 変わり、胸ビレの付け根が体長の数 % 跳ねる
+    const d = Math.hypot(o[0], o[1], o[2]);
+    const k = Math.min(SWITCH_W, Math.sqrt((v * SWITCH_TURN) / Math.max(d, 1e-9)));
+    for (let i = 0; i < 3; i++) {
+      ov[i] += (-2 * k * ov[i] - k * k * o[i]) * dt;
+      o[i] += ov[i] * dt;
+    }
+    if (Math.hypot(...o) < 1e-5 && Math.hypot(...ov) < 1e-5) w.ofs = w.ofsV = undefined;
+    else {
+      p.x += o[0];
+      p.y += o[1];
+      p.z += o[2];
+    }
+  }
   const step = Math.hypot(p.x - w.x, p.y - w.y, p.z - w.z);
   const heading = Math.atan2(p.y - w.y, p.x - w.x);
   if (step > 1e-6 && dt > 0) {
@@ -207,8 +248,13 @@ export function poseWhale(w: WhaleState, P: WhaleParams): WhalePose {
   const L = P.length;
   const A = 0.1 * P.tailAmp; // 尾の先の振幅（体長比）
   const k = (Math.PI * 2) / WAVELENGTH;
-  const height = (s: number) => A * envelope(s) * Math.sin(w.phase - k * s * BODY);
-  const slope = (s: number) => A * (envelope(s) * -k * BODY * Math.cos(w.phase - k * s * BODY) + (-0.35 + 2.5 * s) * Math.sin(w.phase - k * s * BODY)) / BODY;
+  const height = (s: number) =>
+    A * envelope(s) * Math.sin(w.phase - k * s * BODY);
+  const slope = (s: number) =>
+    (A *
+      (envelope(s) * -k * BODY * Math.cos(w.phase - k * s * BODY) +
+        2.946 * s * s * Math.sin(w.phase - k * s * BODY))) /
+    BODY;
 
   const roll = w.roll;
   const rollWidth = Math.sqrt(Math.cos(roll) ** 2 + (0.85 * Math.sin(roll)) ** 2);
@@ -329,23 +375,31 @@ export function skeleton3D(w: WhaleState, P: WhaleParams): Skeleton3 {
     pts.push({
       x: at.x + (head.x - hd.x * back - at.x) * rigid,
       y: at.y + (head.y - hd.y * back - at.y) * rigid,
-      z: at.z + (head.z - hd.z * back - at.z) * rigid + height(s) * L * P.depth,
+      z: at.z + (head.z - hd.z * back - at.z) * rigid,
       s,
     });
   }
 
   const roll = w.roll;
   const cr = Math.cos(roll), sr = Math.sin(roll);
-  const joints: Joint3[] = pts.map((pt, i) => {
-    const a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, JOINTS - 1)];
-    const f = norm([a.x - b.x, a.y - b.y, a.z - b.z]);
+  // 各関節の向き（頭の方向 f、左 n、お腹 v）。傾き（roll）を含む
+  const frames = (q: V3[]) => q.map((_, i) => {
+    const a = q[Math.max(i - 1, 0)], b = q[Math.min(i + 1, JOINTS - 1)];
+    const f = norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]]);
     // お腹の向き（傾いていなければ見ている人の方）
     const v0 = norm(add([0, 0, 1], f, -f[2]));
     const n0 = cross(v0, f); // 左
-    const n = norm(add(scale(n0, cr), v0, sr));
-    const v = norm(add(scale(v0, cr), n0, -sr));
+    return { f, n: norm(add(scale(n0, cr), v0, sr)), v: norm(add(scale(v0, cr), n0, -sr)) };
+  });
+  // 尾の振りは体の背腹方向に加える。うねりのない中心線から向きを求め、そのお腹の向きへずらしてから、
+  // ずらした後の形で向きを取り直す（深く傾いて曲がるときも、尾は体に対して上下に振れる）
+  const center: V3[] = pts.map((pt) => [pt.x, pt.y, pt.z]);
+  const neutral = frames(center);
+  const swung = center.map((c, i) => add(c, neutral[i].v, height(pts[i].s) * L * P.depth));
+  const final = frames(swung);
+  const joints: Joint3[] = pts.map((pt, i) => {
     const hw = profile(pt.s) * L * P.girth;
-    return { p: [pt.x, pt.y, pt.z], f, n, v, hw, hh: hw * 0.88, s: pt.s };
+    return { p: swung[i], ...final[i], hw, hh: hw * 0.88, s: pt.s };
   });
 
   // 胸ビレ
@@ -355,11 +409,19 @@ export function skeleton3D(w: WhaleState, P: WhaleParams): Skeleton3 {
   const lerp3 = (a: V3, b: V3) => add(scale(a, 1 - fk), b, fk);
   const jp = lerp3(ja.p, jb.p), jf = ja.f, jn = ja.n, jv = ja.v;
   const jhw = ja.hw + (jb.hw - ja.hw) * fk;
-  const finSway = Math.sin(w.phase + 1.2) * 0.04;
+  const finSway = 0.055 * Math.sin(0.47 * w.phase + 1.2);
   const fins = [1, -1].map((side) => {
-    const sweep = 0.65 + finSway - side * w.turnRate * 0.25;
-    const droop = 0.28;
-    const base = add(add(jp, jn, side * jhw * 0.62), jv, jhw * 0.88 * 0.45);
+    const sweep =
+      0.42 +
+      0.38 * P.tailAmp +
+      finSway -
+      side * 0.2 * Math.tanh(w.turnRate * 2);
+    const droop =
+      0.17 +
+      0.24 * side * Math.sin(roll) +
+      0.065 * Math.sin(w.phase * 0.45 + side);
+    // 付け根は体の表面のすぐ内側（断面の半径の約 95%）。深く埋めると、斜めや横から見たときに胴の中から生えて見える
+    const base = add(add(jp, jn, side * jhw * 0.73), jv, jhw * 0.88 * 0.53);
     const dir = norm(add(add(scale(jf, -Math.sin(sweep)), jn, side * Math.cos(sweep)), jv, droop));
     const chordDir = norm(add(jf, dir, -dot(jf, dir)));
     return { base, dir, chordDir, len: FIN_LEN * L * P.finLength, chord: FIN_CHORD * L * P.finLength };
@@ -367,21 +429,234 @@ export function skeleton3D(w: WhaleState, P: WhaleParams): Skeleton3 {
 
   // 尾ビレ: 尾柄の傾きより少し先行して迎え角をとる
   const tail = joints[JOINTS - 1];
-  const pitch = 0.45 * Math.cos(w.phase - k * BODY);
-  const chordDir = norm(add(scale(tail.f, -Math.cos(pitch)), tail.v, Math.sin(pitch)));
-  const fluke = { root: tail.p, side: tail.n, chordDir, span: FLUKE_HALF * L * P.flukeSpan, chord: FLUKE_CHORD * L };
+  const pitch = 0.94 * P.tailAmp * Math.cos(w.phase - k * BODY);
+  const chordDir = norm(
+    add(scale(tail.f, -Math.cos(pitch)), tail.v, Math.sin(pitch)),
+  );
+  const fluke = {
+    root: tail.p,
+    side: tail.n,
+    chordDir,
+    span: FLUKE_HALF * L * P.flukeSpan,
+    chord: FLUKE_CHORD * L,
+  };
 
   return { joints, fins, fluke };
 }
 
+/** 道筋の形を決める値（画面の横縦比で変わる） */
+export type PathShape = Pick<
+  WhaleParams,
+  'f8w' | 'f8h' | 'f8d' | 'f8z' | 'f8mirror' | 'pathKind' | 'f8upright'
+>;
+const pathShape = (P: WhaleParams): PathShape => ({
+  f8w: P.f8w,
+  f8h: P.f8h,
+  f8d: P.f8d,
+  f8z: P.f8z,
+  f8mirror: P.f8mirror,
+  pathKind: P.pathKind,
+  f8upright: P.f8upright,
+});
+const sameShape = (a: PathShape, b: PathShape) =>
+  a.f8w === b.f8w &&
+  a.f8h === b.f8h &&
+  a.f8d === b.f8d &&
+  a.f8z === b.f8z &&
+  a.f8mirror === b.f8mirror &&
+  a.pathKind === b.pathKind &&
+  a.f8upright === b.f8upright;
+
+// 乗り換えのばねの固さの上限（1/秒）と、引く力の上限（泳ぐ速さ × この値。rad/秒の旋回に相当）
+const SWITCH_W = 0.7;
+const SWITCH_TURN = 0.5;
+
+const unitTangent = (S: PathShape, t: number) => {
+  const a = pathPos(S, t - 1e-3),
+    b = pathPos(S, t + 1e-3);
+  const d = [b.x - a.x, b.y - a.y, b.z - a.z];
+  const n = Math.hypot(d[0], d[1], d[2]) || 1;
+  return [d[0] / n, d[1] / n, d[2] / n];
+};
+
+/**
+ * 道筋の形が変わったとき（Codex K-004 12/18 06:17 の追補）。
+ * 同じ tau のまま新しい形に移ると、頭が 1 フレームで別の場所へ飛び、胸ビレの付け根が体長の
+ * 数倍動く。いまの位置に近く、向きの揃う点を新しい道筋の上で探して乗り換え、残りのずれと
+ * 速さの差はばね（stepFigure8）で戻す。位置も速さも途切れない
+ */
+function switchPath(w: WhaleState, from: PathShape, to: PathShape, v: number) {
+  const reach = v * 8; // 8 秒で進む距離。向きの違いをこの距離の 2 乗で数える
+  const tf = unitTangent(from, w.tau);
+  const ov = w.ofsV ?? [0, 0, 0];
+  const vel = w.join
+    ? [w.join[0] * v, w.join[1] * v, w.join[2] * v]
+    : [tf[0] * v + ov[0], tf[1] * v + ov[1], tf[2] * v + ov[2]];
+  const vn = Math.hypot(vel[0], vel[1], vel[2]) || 1;
+  const dir = [vel[0] / vn, vel[1] / vn, vel[2] / vn];
+  // 位置の近さと、進む向きの揃い方（逆向きの枝へ乗らない）で選ぶ。z は周期を持たないので
+  // 今の tau の前後半周だけを探す
+  const cost = (t: number) => {
+    const p = pathPos(to, t),
+      tt = unitTangent(to, t);
+    const d2 = (p.x - w.x) ** 2 + (p.y - w.y) ** 2 + (p.z - w.z) ** 2;
+    const align = dir[0] * tt[0] + dir[1] * tt[1] + dir[2] * tt[2];
+    return d2 + (1 - align) * reach ** 2;
+  };
+  // 大きさだけの変化（横縦比 1.05〜1.4 のリサイズ）は同じ tau のまま、ずれだけをばねで戻す。
+  // 毎フレーム探し直すと、連続リサイズ中に枝を行き来して進む向きが乱れる
+  const sameKind =
+    (from.f8upright ?? 0) === (to.f8upright ?? 0) &&
+    (from.pathKind ?? 0) === (to.pathKind ?? 0) &&
+    (from.f8mirror ?? 1) === (to.f8mirror ?? 1);
+  let best = w.tau,
+    bestCost = cost(w.tau);
+  const N = sameKind ? -1 : 180;
+  for (let i = 0; i <= N; i++) {
+    const t = w.tau - Math.PI + (i / N) * 2 * Math.PI;
+    const c = cost(t);
+    if (c < bestCost) {
+      best = t;
+      bestCost = c;
+    }
+  }
+  // 近くを細かく詰める
+  for (let h = sameKind ? 0 : Math.PI / N; h > 1e-4; h *= 0.5) {
+    for (const t of [best - h, best + h]) {
+      const c = cost(t);
+      if (c < bestCost) {
+        best = t;
+        bestCost = c;
+      }
+    }
+  }
+  w.tau = best;
+  if (!sameKind || w.join) {
+    // 形の種類が変わったら、曲がる速さに上限を設けて泳いで合流する（rejoin）。
+    // ばねで戻すと、元の進む向きと新しい道筋の向きが 90° 以上ずれていたとき、頭の横の速さが
+    // ほぼ 0 を通って向きが 0.3 秒で半回転し、胸ビレの付け根が体長の 5% 跳ねた（12/18 08:21 の追補）
+    w.join = [dir[0], dir[1], dir[2]];
+    w.ofs = w.ofsV = undefined;
+    return;
+  }
+  const p = pathPos(to, best),
+    tt = unitTangent(to, best);
+  w.ofs = [w.x - p.x, w.y - p.y, w.z - p.z];
+  w.ofsV = [vel[0] - tt[0] * v, vel[1] - tt[1] * v, vel[2] - tt[2] * v];
+}
+
+// 合流の間の、頭の向きの変わる速さの上限（rad/秒）。定常の八の字の旋回は 0.5 rad/秒前後
+const JOIN_TURN = 0.8;
+// 合流の間の、頭の上下方向の向きの上限（単位ベクトルの z）。真上・真下を向くと画面上の向きが回る
+const JOIN_Z = 0.6;
+// 合流の間の泳ぐ速さの上限（ふだんの速さの倍率）と、道筋から体長 1 つ離れるごとの上げ幅
+const JOIN_FAST = 2.5;
+const JOIN_FAR = 2;
+// 速める距離の下限（体長比）。これより近ければふだんの速さ
+const JOIN_EASE = 0.2;
+// 合流の間の速さの倍率の、1 秒あたりの変化の上限
+const JOIN_ACC = 0.5;
+// 合流の間に目指す、道筋の上の先の点までの距離（体長比）
+const JOIN_LOOK = 1.0;
+
+/**
+ * 新しい道筋へ泳いで合流する（switchPath で形の種類が変わったとき）。
+ * 道に沿って走る車と同じで、いまの位置から道筋へいちばん近い点（tau はそこへ進める）の少し先を
+ * 目指す。向きは JOIN_TURN を超えずに回し、道筋から離れているほど速く泳ぐ。動く点を追いかけると、
+ * 横へ寄る分の速さが出ず、画面の外から戻るのに 10 秒ほどかかった。
+ * 十分近づいて向きが揃ったら、残りの小さなずれはばねに渡す。target はこのフレームの道筋の点
+ */
+function rejoin(
+  w: WhaleState,
+  target: { x: number; y: number; z: number },
+  S: PathShape,
+  v: number,
+  L: number,
+  pathSpeed: number,
+  dt: number,
+) {
+  const d = w.join!;
+  // 道筋へいちばん近い点。tau は戻さない（前のフレームの tau から先だけを探す）
+  const t0 = w.tau - (v * dt) / pathSpeed;
+  const d2 = (t: number) => {
+    const q = pathPos(S, t);
+    return (q.x - w.x) ** 2 + (q.y - w.y) ** 2 + (q.z - w.z) ** 2;
+  };
+  let tb = t0,
+    cb = d2(t0);
+  for (let i = 1; i <= 24; i++) {
+    const t = t0 + (i / 24) * 0.5;
+    const c = d2(t);
+    if (c < cb) {
+      tb = t;
+      cb = c;
+    }
+  }
+  for (let h = 0.5 / 24; h > 1e-5; h *= 0.5) {
+    for (const t of [tb - h, tb + h]) {
+      const c = d2(t);
+      if (t >= t0 && c < cb) {
+        tb = t;
+        cb = c;
+      }
+    }
+  }
+  w.tau = tb;
+  const dist = Math.sqrt(cb);
+  const g = pathPos(S, tb + (L * JOIN_LOOK) / pathSpeed);
+  // 向きを、画面の上の向き（yaw）と上下の傾き（pitch）に分けて、それぞれ上限まで回す。
+  // 3 次元で一度に回すと、目指す向きが反対側にあるとき真上・真下を通り、画面の上で向きが半回転する
+  const lim = JOIN_TURN * dt,
+    maxPitch = Math.asin(JOIN_Z);
+  const clampP = (z: number) =>
+    Math.max(-maxPitch, Math.min(maxPitch, Math.asin(Math.max(-1, Math.min(1, z)))));
+  const yaw = Math.atan2(d[1], d[0]),
+    pitch = Math.asin(Math.max(-1, Math.min(1, d[2]))); // 今の傾きは切り詰めない（向きが飛ぶ）
+  const wantYaw = Math.atan2(g.y - w.y, g.x - w.x),
+    wantPitch = clampP((g.z - w.z) / (Math.hypot(g.x - w.x, g.y - w.y, g.z - w.z) || 1));
+  let dy = wantYaw - yaw;
+  dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+  const ny = yaw + Math.max(-lim, Math.min(lim, dy)),
+    np = pitch + Math.max(-lim, Math.min(lim, wantPitch - pitch));
+  const nd = [Math.cos(np) * Math.cos(ny), Math.cos(np) * Math.sin(ny), Math.sin(np)];
+  // 道筋から離れているほど速く戻る（画面の外にいることが多い）。近づくとふだんの速さへ
+  // 速さは急に変えない（毎秒 JOIN_ACC 倍まで）。切り替えのフレームで 2.5 倍に跳ぶと付け根が跳ねた
+  const wantSp = Math.min(JOIN_FAST, 1 + JOIN_FAR * Math.max(0, dist / L - JOIN_EASE));
+  const prevSp = w.joinSp ?? 1;
+  w.joinSp = prevSp + Math.max(-JOIN_ACC * dt, Math.min(JOIN_ACC * dt, wantSp - prevSp));
+  const sp = v * w.joinSp;
+  const x = w.x + nd[0] * sp * dt,
+    y = w.y + nd[1] * sp * dt,
+    z = w.z + nd[2] * sp * dt;
+  w.join = [nd[0], nd[1], nd[2]];
+  const q = pathPos(S, tb),
+    tt = unitTangent(S, tb);
+  const left = Math.hypot(x - q.x, y - q.y, z - q.z);
+  if (left < L * 0.02 && nd[0] * tt[0] + nd[1] * tt[1] + nd[2] * tt[2] > 0.995) {
+    // 合流。残りのずれと速さの差はばねで 0 へ
+    w.join = w.joinSp = undefined;
+    w.ofs = [x - q.x, y - q.y, z - q.z];
+    w.ofsV = [nd[0] * sp - tt[0] * v, nd[1] * sp - tt[1] * v, nd[2] * sp - tt[2] * v];
+  }
+  target.x = x;
+  target.y = y;
+  target.z = z;
+}
+
 /** 泳ぐ道筋の上の位置 */
-export function pathPos(P: WhaleParams, t: number) {
+export function pathPos(P: PathShape, t: number) {
   const a = (P.f8w ?? 0.8) * (P.f8mirror ?? 1), b = P.f8h ?? 0.4, c = P.f8d ?? 0.35, z0 = P.f8z ?? 0;
   if ((P.pathKind ?? 0) === 1) {
     // 八の字（横 ±a, 縦 ±b）の外側を回る楕円。八の字とは画面上で交わらない
     return { x: a * 1.3 * Math.cos(t), y: b * 1.7 * Math.sin(t), z: z0 + c * 0.8 * Math.sin(2 * t) };
   }
-  return { x: a * Math.sin(t), y: b * Math.sin(2 * t), z: z0 + c * Math.cos(t) };
+  const z = z0 + c * (Math.cos(t) + 0.24 * Math.sin(1.43 * t));
+  if ((P.f8upright ?? 0) > 0.5) {
+    // 縦の八の字（横 ±a, 縦 ±b）。横の八の字の横幅だけを縮めると、輪の折り返しの半径が
+    // 横幅の 2 乗で小さくなり、体長の数 % のヘアピンになる。縦に置けば折り返しは b² / 8a
+    return { x: a * Math.sin(2 * t), y: b * Math.sin(t), z };
+  }
+  return { x: a * Math.sin(t), y: b * Math.sin(2 * t), z };
 }
 
 /** 道筋の途中（tau）から泳ぎ始めるクジラを作る */

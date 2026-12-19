@@ -84,7 +84,8 @@ uniform float uLenRef;    // この長さより短い線ははっきり、長い
 void main(){
   float bg = wBg(vScreen);
   float byLen = clamp(pow(uLenRef / max(vLen, 1e-4), 0.8), 0.12, 1.0);
-  float a = uLine * (0.2 + 0.8 * bg) * (1.0 - uFog * 0.6) * byLen * mix(0.55, 1.15, vNear) * mix(0.6, 1.1, vInfo.z);
+  float fade = vInfo.x > 2.5 ? vInfo.y : 1.0;   // 喉のひだは後端で薄れて消える
+  float a = uLine * (0.2 + 0.8 * bg) * (1.0 - uFog * 0.6) * byLen * mix(0.55, 1.15, vNear) * mix(0.6, 1.1, vInfo.z) * fade;
   o = vec4(vec3(0.82), a);
 }`;
 
@@ -94,6 +95,7 @@ uniform float uTime;
 void main(){
   // 胴の途中の点は一部を間引いて、まばらにする
   if (vInfo.x < 0.5 && vInfo.z < 0.5 && vInfo.y < 0.35) discard;
+  if (vInfo.x > 2.5) discard;   // 喉のひだの頂点は点にしない
   vec2 c = gl_PointCoord - 0.5;
   float m = smoothstep(0.5, 0.15, length(c));
   float bg = wBg(vScreen);

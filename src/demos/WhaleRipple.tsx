@@ -12,6 +12,7 @@
  */
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createWhaleOnFigure8, skeleton3D, stepWhale, type WhaleParams } from "./whale/whaleModel";
+import { stroke } from "./whale/stroke";
 import { createWhaleMesh, updateWhaleMesh } from "./whale/whaleMesh";
 import { createWhaleRenderer } from "./whale/whaleMeshGL";
 import { WHALE_LOOK, WHALE_SWIM } from "./whale/whaleDefaults";
@@ -864,6 +865,8 @@ export default function WhaleRipple({ damping, rain = true, hint = true, control
       // --- クジラをレイヤーに描く
       const drift = lightDrift(t * P.driftSpeed, P.driftAmount);
       const swims = whales.map((_, i) => whaleSwim(i, P));
+      // 個体ごとの尾打ちと滑走（Codex K-004 試作 c）。速度は尾打ちより遅れて上がる
+      swims.forEach((p, i) => stroke(p, t, i));
       whales.forEach((w, i) => stepWhale(w, dt, swims[i], aspect));
       gl.bindFramebuffer(gl.FRAMEBUFFER, whaleFbo);
       gl.viewport(0, 0, canvas.width, canvas.height);
